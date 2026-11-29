@@ -289,6 +289,8 @@ async fn run(
         loop {
             let act = tokio::select! {
                 biased;
+                // A ready query response must not hide a queued local activity.
+                activity = core.poll_activity_task() => panic!("Unexpected local activity dispatch: {activity:?}"),
                 _ = server.all_answered.notified() => break,
                 act = core.poll_workflow_activation() => match act {
                     Ok(act) => act,
@@ -938,4 +940,56 @@ async fn id_and_type_check_on_newest_completed_task_follows_flag_rules(
         "{:?}",
         live.legacy_query_failures
     );
+}
+
+/// Matching commands requires applying the interleaved resolution, so query preparation must
+/// suppress any unrecorded local activity that workflow code schedules in response.
+#[rstest::rstest]
+#[tokio::test]
+async fn interleaved_resolution_during_query_does_not_execute_local_activity(
+    #[values(false, true)] unchunked: bool,
+    #[values(false, true)] stale: bool,
+) {
+    let schedule_after_cancel: Cmds = |act| {
+        if act
+            .jobs
+            .iter()
+            .any(|j| matches!(j.variant, Some(Job::ResolveActivity(_))))
+        {
+            vec![schedule_local_activity_cmd(
+                2,
+                "local",
+                ActivityCancellationType::TryCancel,
+                Duration::from_secs(60),
+            )]
+        } else {
+            wait_cancel_plain(act)
+        }
+    };
+    let (mut history, _) = resolving_cancel_history();
+    if unchunked {
+        history.set_flags_first_wft(&[CoreInternalFlags::DisableWorkflowTaskChunking], &[]);
+    }
+    if stale {
+        history.add_workflow_task_started();
+        history.add_workflow_task_completed();
+    }
+    let live = run(
+        vec![(false, legacy_query(&history, 8))],
+        0,
+        schedule_after_cancel,
+        None,
+    )
+    .await;
+    assert!(!live.timed_out);
+    assert!(live.wft_failures.is_empty(), "{:?}", live.wft_failures);
+    assert!(
+        live.legacy_query_failures.is_empty(),
+        "{:?}",
+        live.legacy_query_failures
+    );
+    assert_eq!(live.legacy_query_responses, 1);
+    assert_eq!(live.query_answers, ["acked=false signals=1 resolved=[1]"]);
+    assert_eq!(live.count("ResolveActivity"), 1);
+    assert!(live.position("ResolveActivity").unwrap() < live.position("Query").unwrap());
 }
